@@ -7,6 +7,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>UTA Wheelchair Ride Recorder</title>
 <link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <style>
   :root{
     --navy:#14213D; --navy2:#22335C; --orange:#B5541A; --bg:#F7F6F1; --card:#FFFFFF;
@@ -82,6 +86,17 @@
   .sess button{padding:8px 10px;font-size:13px;border-radius:8px;background:#EAEEF2;color:var(--navy)}
   .sess button.del{background:#fff;color:var(--bad);border:1px solid #F1C3BC}
   .sess button.del.armed{background:var(--bad);color:#fff}
+  .map{height:300px;border:1px solid var(--line);border-radius:8px;background:#ECE8DF;position:relative;overflow:hidden}
+  .map.small{height:170px}
+  .map canvas{width:100%;height:100%;display:block}
+  .map-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+  .map-head h2{margin:0}
+  .linkbtn{background:none;color:var(--navy);padding:4px 2px;font-size:13px;text-decoration:underline}
+  .legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--muted);margin-top:8px}
+  .legend i{display:inline-block;width:18px;height:5px;border-radius:3px;margin-right:5px;vertical-align:middle}
+  .legend b.tagdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--orange);border:2px solid #fff;
+    box-shadow:0 0 0 1px var(--orange);margin-right:5px;vertical-align:-1px}
+  .maptip{font-size:12px;color:var(--muted);margin:6px 0 0}
   footer{font-size:12px;color:var(--muted);text-align:center;margin-top:16px}
 </style>
 </head>
@@ -185,6 +200,12 @@
     </div>
 
     <div class="card">
+      <div class="map-head"><h2>Your route</h2><div><button class="linkbtn" id="btnRecenter">Recenter</button> <button class="linkbtn" id="btnMapToggle">Hide map</button></div></div>
+      <div class="map small" id="liveMap"></div>
+      <p class="maptip" id="liveMapTip">Waiting for GPS…</p>
+    </div>
+
+    <div class="card">
       <h2>Tag what you pass</h2>
       <div class="tags" id="tags"></div>
       <div class="note-row">
@@ -200,11 +221,23 @@
   <!-- ============ DONE ============ -->
   <section id="done" class="hidden">
     <div class="card">
-      <h2>Recording saved</h2>
+      <h2 id="doneTitle">Recording saved</h2>
       <div id="doneSummary" class="small"></div>
       <button class="btn orange" id="btnShare" style="margin-top:12px">Send / share file</button>
       <button class="btn ghost" id="btnDownload">Download ZIP</button>
       <button class="btn" id="btnNew">New recording</button>
+    </div>
+    <div class="card">
+      <h2 style="margin-bottom:8px">Route travelled</h2>
+      <div class="map" id="doneMap"></div>
+      <div class="legend">
+        <span><i style="background:#2E7D4F"></i>Smoother</span>
+        <span><i style="background:#D69E2E"></i>Moderate</span>
+        <span><i style="background:#B23A2E"></i>Rougher</span>
+        <span><i style="background:#9AA0AA"></i>Stopped / no data</span>
+        <span><b class="tagdot"></b>Your tags</span>
+      </div>
+      <p class="maptip" id="doneMapTip">Colours compare parts of this ride with each other (vibration relative to the ride's median), not an absolute standard.</p>
     </div>
   </section>
 
@@ -241,7 +274,7 @@ const STUDY = {
     ["grass_gravel","Grass / gravel"], ["detour","Had to detour"], ["rest","Stopped / rest"]
   ]
 };
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "1.1.0";
 
 /* ===================================================================== */
 const $ = id => document.getElementById(id);
@@ -351,6 +384,7 @@ function onPos(p) {
   if (c.accuracy <= 25) {
     if (S.lastGood) S.distance += haversine(S.lastGood[0], S.lastGood[1], c.latitude, c.longitude);
     S.lastGood = [c.latitude, c.longitude];
+    liveMapAddPoint(c.latitude, c.longitude);
   }
 }
 function onPosErr(err) {
@@ -454,6 +488,7 @@ async function start() {
   recording = true;
   await saveMeta();
   show("rec");
+  liveMapInit();
   $("tWho").textContent = pid + (route ? " · " + route : "");
   $("bnHidden").classList.remove("show");
   await requestWake();
@@ -523,12 +558,7 @@ async function stop() {
   await saveMeta();
   releaseWake();
   lastSession = S.id;
-  $("doneSummary").innerHTML =
-    `<b>${S.participant_id}${S.route_id ? " · " + S.route_id : ""}</b><br>` +
-    `${fmtDur(S.duration_s)} · ${S.distance_m} m · ${S.counts.motion.toLocaleString()} motion samples (${S.mean_motion_hz} Hz) · ` +
-    `${S.counts.gps} GPS fixes · ${S.counts.events} tags<br>` +
-    (DB.db ? "Saved on this phone. Send the file to the research team now." : "<b>Not saved on the phone</b>: export it now before closing this page.");
-  show("done");
+  await showDone(S.id, true);
   renderSessions();
 }
 
@@ -571,6 +601,7 @@ STUDY.tags.forEach(([key, label]) => {
     b.classList.add("flash"); setTimeout(() => b.classList.remove("flash"), 250);
     if (navigator.vibrate) navigator.vibrate(30);
     logLine(label, t);
+    liveMapAddTag(label);
   });
   $("tags").appendChild(b);
 });
@@ -580,7 +611,7 @@ function logLine(label, t) {
 }
 $("btnNote").addEventListener("click", () => {
   const v = $("noteIn").value.trim(); if (!v) return;
-  const t = addEvent("note", v); $("noteIn").value = ""; logLine("Note: " + v, t);
+  const t = addEvent("note", v); $("noteIn").value = ""; logLine("Note: " + v, t); liveMapAddTag("Note: " + v);
 });
 
 /* background / wake lock */
@@ -631,7 +662,7 @@ function makeZip(files) {
 const csv = (head, rows) => head.join(",") + "\n" + rows.map(r => r.map(v => {
   const s = String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(",")).join("\n") + "\n";
 
-async function buildZip(sid) {
+async function loadSession(sid) {
   let meta, chunks;
   if (DB.db) {
     meta = (await DB.allSessions()).find(s => s.id === sid);
@@ -641,7 +672,12 @@ async function buildZip(sid) {
   if (!chunks || !chunks.length) chunks = memChunks.filter(c => c.sid === sid);
   chunks.sort((a, b) => a.n - b.n);
   const all = { motion: [], orient: [], gps: [], events: [] };
-  chunks.forEach(c => { for (const k in all) all[k].push(...c[k]); });
+  chunks.forEach(c => { for (const k in all) for (const r of c[k]) all[k].push(r); });
+  return { meta, all };
+}
+async function buildZip(sid) {
+  const { meta, all } = await loadSession(sid);
+  const R = analyseRoute(all);
   const base = meta.start_unix_ms;
   const withUnix = rows => rows.map(r => [r[0], Math.round(base + r[0]), ...r.slice(1)]);
   const info = Object.assign({}, meta, {
@@ -649,7 +685,8 @@ async function buildZip(sid) {
       "motion.csv": "devicemotion events. acc_* = acceleration without gravity (m/s²); accg_* = acceleration including gravity (m/s²); rot_* = rotation rate (deg/s) about the phone's z (alpha), x (beta) and y (gamma) axes; interval as reported by the browser (ms on Android; iOS may report seconds).",
       "orientation.csv": "deviceorientation events: alpha (compass-like, deg), beta (front-back tilt, deg), gamma (left-right tilt, deg); compass_heading on iOS only.",
       "gps.csv": "Geolocation fixes: lat/lon (WGS84), accuracy (m, 68% radius), altitude (m), speed (m/s), heading (deg).",
-      "events.csv": "Tags tapped by the participant plus system events (calibration_start/end, app_hidden/visible, recording_end)."
+      "events.csv": "Tags tapped by the participant plus system events (calibration_start/end, app_hidden/visible, recording_end).",
+      "route.geojson": "Route travelled (GPS fixes with accuracy <= 25 m): one 'track' line, 'segment' lines between consecutive fixes with vertical-vibration RMS (m/s²) and class relative to this ride's median (smooth <= 1.25x, moderate <= 2x, rough > 2x; 'none' = stopped or no data), and 'tag' points."
     },
     axes: "Phone axes: x = right edge of screen, y = top of screen, z = out of the screen (W3C DeviceOrientation spec).",
     time: "t_ms = milliseconds since recording start (monotonic clock); unix_ms = start_unix_ms + t_ms.",
@@ -661,7 +698,8 @@ async function buildZip(sid) {
     { name: folder + "motion.csv", data: csv(["t_ms","unix_ms","acc_x","acc_y","acc_z","accg_x","accg_y","accg_z","rot_alpha","rot_beta","rot_gamma","interval"], withUnix(all.motion)) },
     { name: folder + "orientation.csv", data: csv(["t_ms","unix_ms","alpha","beta","gamma","compass_heading"], withUnix(all.orient)) },
     { name: folder + "gps.csv", data: csv(["t_ms","unix_ms","fix_unix_ms","lat","lon","accuracy_m","altitude_m","altitude_accuracy_m","speed_mps","heading_deg"], withUnix(all.gps)) },
-    { name: folder + "events.csv", data: csv(["t_ms","unix_ms","wall_unix_ms","label","note"], withUnix(all.events)) }
+    { name: folder + "events.csv", data: csv(["t_ms","unix_ms","wall_unix_ms","label","note"], withUnix(all.events)) },
+    { name: folder + "route.geojson", data: JSON.stringify(routeGeoJSON(meta, R)) }
   ]);
   return new File([zip], meta.id + ".zip", { type: "application/zip" });
 }
@@ -695,6 +733,7 @@ async function renderSessions() {
     const st = new Date(s.start_unix_ms);
     row.innerHTML = `<div class="meta"><b>${esc(s.participant_id)}${s.route_id ? " · " + esc(s.route_id) : ""}</b>
       <span>${st.toLocaleDateString()} ${st.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})} · ${s.duration_s ? fmtDur(s.duration_s) : "unfinished"} · ${s.distance_m ?? "?"} m</span></div>`;
+    const vw = document.createElement("button"); vw.textContent = "View"; vw.onclick = () => showDone(s.id, false);
     const sh = document.createElement("button"); sh.textContent = "Send"; sh.onclick = () => shareOrDownload(s.id);
     const dl = document.createElement("button"); dl.textContent = "ZIP"; dl.onclick = async () => download(await buildZip(s.id));
     const del = document.createElement("button"); del.textContent = "Delete"; del.className = "del";
@@ -702,10 +741,215 @@ async function renderSessions() {
       if (!del.classList.contains("armed")) { del.classList.add("armed"); del.textContent = "Sure?"; setTimeout(() => { del.classList.remove("armed"); del.textContent = "Delete"; }, 3000); return; }
       await DB.del(s.id); renderSessions();
     };
-    row.append(sh, dl, del); box.appendChild(row);
+    row.append(vw, sh, dl, del); box.appendChild(row);
   });
 }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+
+/* ---------------- route maps ---------------- */
+const ROUTE_COL = { smooth: "#2E7D4F", moderate: "#D69E2E", rough: "#B23A2E", none: "#9AA0AA", live: "#14213D" };
+const ROUTE_NAME = { smooth: "Smoother", moderate: "Moderate", rough: "Rougher", none: "Stopped / no data" };
+const TAG_LABEL = Object.fromEntries(STUDY.tags);
+const SYS_EVENTS = new Set(["calibration_start", "calibration_end", "app_hidden", "app_visible", "recording_end"]);
+const UTA_CENTER = [32.7299, -97.1131];
+const leafletOK = () => typeof window.L !== "undefined" && typeof L.map === "function";
+
+function newLeaflet(el) {
+  const m = L.map(el, { zoomControl: true, attributionControl: true });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(m);
+  m.setView(UTA_CENTER, 16);
+  return m;
+}
+
+/* Fallback when the map library or tiles can't load (offline): route shape on a plain canvas. */
+function drawRouteCanvas(el, R) {
+  let cv = el.querySelector("canvas.fallback");
+  if (!cv) { el.innerHTML = ""; cv = document.createElement("canvas"); cv.className = "fallback"; el.appendChild(cv); }
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.width = Math.max(1, el.clientWidth * dpr), H = cv.height = Math.max(1, el.clientHeight * dpr);
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = "#ECE8DF"; ctx.fillRect(0, 0, W, H);
+  if (!R.pts.length) return;
+  let a0 = Infinity, a1 = -Infinity, o0 = Infinity, o1 = -Infinity;
+  R.pts.forEach(([a, o]) => { a0 = Math.min(a0, a); a1 = Math.max(a1, a); o0 = Math.min(o0, o); o1 = Math.max(o1, o); });
+  const k = Math.cos((a0 + a1) / 2 * Math.PI / 180), pad = 18 * dpr;
+  const sx = Math.max((o1 - o0) * k, 2e-5), sy = Math.max(a1 - a0, 2e-5);
+  const sc = Math.min((W - 2 * pad) / sx, (H - 2 * pad) / sy);
+  const cw = (o1 - o0) * k * sc, ch = (a1 - a0) * sc;
+  const P = ([a, o]) => [(W - cw) / 2 + (o - o0) * k * sc, (H + ch) / 2 - (a - a0) * sc];
+  ctx.lineWidth = 4 * dpr; ctx.lineCap = "round";
+  const segs = R.segs.length ? R.segs : R.pts.slice(1).map((p, i) => ({ a: R.pts[i], b: p, cls: "live" }));
+  segs.forEach(sg => { ctx.strokeStyle = ROUTE_COL[sg.cls]; ctx.beginPath(); ctx.moveTo(...P(sg.a)); ctx.lineTo(...P(sg.b)); ctx.stroke(); });
+  R.tags.forEach(t => { const [x, y] = P([t.lat, t.lon]); ctx.fillStyle = "#B5541A"; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2 * dpr;
+    ctx.beginPath(); ctx.arc(x, y, 6 * dpr, 0, 7); ctx.fill(); ctx.stroke(); });
+  const [lx, ly] = P(R.pts[R.pts.length - 1]);
+  ctx.fillStyle = "#1E6FD9"; ctx.beginPath(); ctx.arc(lx, ly, 6 * dpr, 0, 7); ctx.fill();
+}
+
+/* live map while recording */
+const LM = { map: null, line: null, me: null, tags: null, follow: true, shown: true, first: true, pts: [], tagPts: [] };
+function liveMapInit() {
+  LM.pts = []; LM.tagPts = []; LM.follow = true; LM.first = true;
+  if (leafletOK()) {
+    if (!LM.map) {
+      LM.map = newLeaflet($("liveMap"));
+      LM.line = L.polyline([], { color: ROUTE_COL.live, weight: 5, opacity: .9 }).addTo(LM.map);
+      LM.me = L.circleMarker(UTA_CENTER, { radius: 7, color: "#fff", weight: 2, fillColor: "#1E6FD9", fillOpacity: 1 });
+      LM.tags = L.layerGroup().addTo(LM.map);
+      LM.map.on("dragstart", () => { LM.follow = false; });
+    } else { LM.line.setLatLngs([]); LM.tags.clearLayers(); LM.me.remove(); LM.map.setView(UTA_CENTER, 16); }
+    setTimeout(() => LM.map.invalidateSize(), 60);
+  } else drawRouteCanvas($("liveMap"), { pts: [], segs: [], tags: [] });
+  $("liveMapTip").textContent = "Waiting for GPS…";
+}
+function liveMapAddPoint(lat, lon) {
+  LM.pts.push([lat, lon]);
+  if (LM.map) {
+    LM.line.addLatLng([lat, lon]); LM.me.setLatLng([lat, lon]);
+    if (!LM.map.hasLayer(LM.me)) LM.me.addTo(LM.map);
+    if (LM.first) { LM.map.setView([lat, lon], 18); LM.first = false; }
+    else if (LM.follow && LM.shown) LM.map.panTo([lat, lon], { animate: false });
+    $("liveMapTip").textContent = "Blue dot = you. Drag to look around; tap Recenter to follow again.";
+  } else {
+    if (LM.shown) drawRouteCanvas($("liveMap"), { pts: LM.pts, segs: [], tags: LM.tagPts });
+    $("liveMapTip").textContent = "Map background unavailable (no internet): showing the route shape only.";
+  }
+}
+function liveMapAddTag(label) {
+  if (!S || !S.lastGood) return;
+  const [lat, lon] = S.lastGood;
+  LM.tagPts.push({ lat, lon, label });
+  if (LM.map) L.circleMarker([lat, lon], { radius: 6, color: "#fff", weight: 2, fillColor: "#B5541A", fillOpacity: 1 })
+                .bindTooltip(label).addTo(LM.tags);
+  else if (LM.shown) drawRouteCanvas($("liveMap"), { pts: LM.pts, segs: [], tags: LM.tagPts });
+}
+$("btnMapToggle").addEventListener("click", () => {
+  LM.shown = !LM.shown;
+  $("liveMap").style.display = LM.shown ? "" : "none";
+  $("btnRecenter").style.display = LM.shown ? "" : "none";
+  $("btnMapToggle").textContent = LM.shown ? "Hide map" : "Show map";
+  if (LM.shown) {
+    if (LM.map) { LM.map.invalidateSize(); if (LM.pts.length) LM.map.panTo(LM.pts[LM.pts.length - 1], { animate: false }); }
+    else drawRouteCanvas($("liveMap"), { pts: LM.pts, segs: [], tags: LM.tagPts });
+  }
+});
+$("btnRecenter").addEventListener("click", () => {
+  LM.follow = true;
+  if (LM.map && LM.pts.length) LM.map.setView(LM.pts[LM.pts.length - 1], Math.max(LM.map.getZoom(), 17));
+});
+
+/* route analysis: GPS track + vertical vibration between consecutive fixes */
+function analyseRoute(all) {
+  const calEnd = ((all.events.find(e => e[2] === "calibration_end")) || [0])[0];
+  const gps = all.gps.filter(r => r[4] !== "" && +r[4] <= 25)
+    .map(r => ({ t: +r[0], lat: +r[2], lon: +r[3], spd: (r[7] === "" || +r[7] < 0) ? null : +r[7] }))
+    .sort((a, b) => a.t - b.t);
+  const m = all.motion.filter(r => r[4] !== "" && r[5] !== "" && r[6] !== "").sort((a, b) => a[0] - b[0]);
+  const tv = new Float64Array(m.length), vv = new Float64Array(m.length);
+  let g = null, tPrev = 0;
+  m.forEach((r, i) => {
+    const gx = +r[4], gy = +r[5], gz = +r[6], t = r[0] / 1000;
+    if (!g) g = [gx, gy, gz];
+    else { const dt = Math.max(t - tPrev, 1e-4), a = dt / (1 + dt);   // 1 s low-pass = gravity direction
+           g[0] += a * (gx - g[0]); g[1] += a * (gy - g[1]); g[2] += a * (gz - g[2]); }
+    tPrev = t;
+    const n = Math.hypot(g[0], g[1], g[2]) || 1;
+    const has = r[1] !== "" && r[2] !== "" && r[3] !== "";
+    const dx = has ? +r[1] : gx - g[0], dy = has ? +r[2] : gy - g[1], dz = has ? +r[3] : gz - g[2];
+    tv[i] = r[0]; vv[i] = (dx * g[0] + dy * g[1] + dz * g[2]) / n;
+  });
+  const segs = []; let j = 0, dist = 0;
+  for (let i = 1; i < gps.length; i++) {
+    const A = gps[i - 1], B = gps[i], d = haversine(A.lat, A.lon, B.lat, B.lon), dt = (B.t - A.t) / 1000;
+    dist += d;
+    while (j < tv.length && tv[j] <= A.t) j++;
+    let k = j, s1 = 0, s2 = 0, n = 0;
+    while (k < tv.length && tv[k] <= B.t) { s1 += vv[k]; s2 += vv[k] * vv[k]; n++; k++; }
+    const rms = n >= 5 ? Math.sqrt(Math.max(s2 / n - (s1 / n) ** 2, 0)) : null;
+    const spd = B.spd !== null ? B.spd : (dt > 0 ? d / dt : 0);
+    const moving = A.t >= calEnd && dt > 0 && dt <= 5 && spd >= 0.3;
+    segs.push({ a: [A.lat, A.lon], b: [B.lat, B.lon], t0: A.t, t1: B.t, dist: d, rms, moving });
+  }
+  const ok = segs.filter(x => x.moving && x.rms !== null).map(x => x.rms).sort((a, b) => a - b);
+  const med = ok.length ? (ok.length % 2 ? ok[(ok.length - 1) / 2] : (ok[ok.length / 2 - 1] + ok[ok.length / 2]) / 2) : null;
+  const len = { smooth: 0, moderate: 0, rough: 0, none: 0 };
+  segs.forEach(x => {
+    x.rel = (x.moving && x.rms !== null && med) ? x.rms / med : null;
+    x.cls = x.rel === null ? "none" : x.rel <= 1.25 ? "smooth" : x.rel <= 2 ? "moderate" : "rough";
+    len[x.cls] += x.dist;
+  });
+  const tags = [];
+  all.events.forEach(e => {
+    if (SYS_EVENTS.has(e[2]) || !gps.length) return;
+    let best = null, bd = Infinity;
+    gps.forEach(p => { const dd = Math.abs(p.t - e[0]); if (dd < bd) { bd = dd; best = p; } });
+    if (best && bd <= 5000) tags.push({ lat: best.lat, lon: best.lon, t: e[0], key: e[2],
+      label: e[2] === "note" ? "Note: " + e[3] : (TAG_LABEL[e[2]] || e[2]) });
+  });
+  return { pts: gps.map(p => [p.lat, p.lon]), segs, tags, dist, median: med, len };
+}
+
+function routeGeoJSON(meta, R) {
+  const ll = p => [+(+p[1]).toFixed(7), +(+p[0]).toFixed(7)];
+  const f = [];
+  if (R.pts.length > 1) f.push({ type: "Feature", geometry: { type: "LineString", coordinates: R.pts.map(ll) },
+    properties: { kind: "track", session: meta.id, participant_id: meta.participant_id, route_id: meta.route_id,
+                  distance_m: Math.round(R.dist), median_rms_ms2: R.median === null ? null : +R.median.toFixed(4) } });
+  R.segs.forEach((x, i) => f.push({ type: "Feature", geometry: { type: "LineString", coordinates: [ll(x.a), ll(x.b)] },
+    properties: { kind: "segment", seq: i, t_start_ms: x.t0, t_end_ms: x.t1, length_m: +x.dist.toFixed(1), moving: x.moving,
+                  rms_ms2: x.rms === null ? null : +x.rms.toFixed(4), relative: x.rel === null ? null : +x.rel.toFixed(3), class: x.cls } }));
+  R.tags.forEach(t => f.push({ type: "Feature", geometry: { type: "Point", coordinates: ll([t.lat, t.lon]) },
+    properties: { kind: "tag", label: t.key, text: t.label, t_ms: t.t } }));
+  return { type: "FeatureCollection", features: f };
+}
+
+/* finish / view screen */
+const DM = { map: null, layer: null };
+async function showDone(sid, fresh) {
+  const { meta, all } = await loadSession(sid);
+  if (!meta) return;
+  lastSession = sid;
+  const R = analyseRoute(all);
+  const st = new Date(meta.start_unix_ms);
+  const n = all.events.filter(e => !SYS_EVENTS.has(e[2])).length;
+  const m = x => Math.round(x) + " m";
+  $("doneTitle").textContent = fresh ? "Recording saved" : "Saved recording";
+  $("doneSummary").innerHTML =
+    `<b>${esc(meta.participant_id)}${meta.route_id ? " · " + esc(meta.route_id) : ""}</b> · ${st.toLocaleDateString()} ${st.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}<br>` +
+    `${meta.duration_s ? fmtDur(meta.duration_s) : "unfinished"} · ${m(R.dist)} · ${all.motion.length.toLocaleString()} motion samples` +
+    `${meta.mean_motion_hz ? " (" + meta.mean_motion_hz + " Hz)" : ""} · ${R.pts.length} good GPS fixes · ${n} tags<br>` +
+    (R.median !== null ? `Smoother ${m(R.len.smooth)} · Moderate ${m(R.len.moderate)} · Rougher ${m(R.len.rough)}<br>` : "") +
+    (fresh ? (DB.db ? "Saved on this phone. Send the file to the research team now." : "<b>Not saved on the phone</b>: export it now before closing this page.") : "");
+  show("done");
+  window.scrollTo(0, 0);
+  renderRouteMap(R);
+  renderSessions();
+}
+function renderRouteMap(R) {
+  const el = $("doneMap"), tip = $("doneMapTip");
+  const base = "Colours compare parts of this ride with each other (vibration relative to the ride's median), not an absolute standard.";
+  if (!R.pts.length) {
+    if (DM.map) DM.layer.clearLayers(); else drawRouteCanvas(el, R);
+    tip.textContent = "No GPS positions with good accuracy were recorded, so the route can't be drawn."; return;
+  }
+  if (leafletOK()) {
+    if (!DM.map) { DM.map = newLeaflet(el); DM.layer = L.layerGroup().addTo(DM.map); }
+    DM.layer.clearLayers();
+    R.segs.forEach(x => L.polyline([x.a, x.b], { color: ROUTE_COL[x.cls], weight: 6, opacity: .95, lineCap: "round" })
+      .bindTooltip(ROUTE_NAME[x.cls] + (x.rms !== null ? ` · ${x.rms.toFixed(2)} m/s² RMS` : "")).addTo(DM.layer));
+    L.circleMarker(R.pts[0], { radius: 7, color: "#14213D", weight: 3, fillColor: "#fff", fillOpacity: 1 }).bindTooltip("Start").addTo(DM.layer);
+    L.circleMarker(R.pts[R.pts.length - 1], { radius: 7, color: "#fff", weight: 2, fillColor: "#14213D", fillOpacity: 1 }).bindTooltip("End").addTo(DM.layer);
+    R.tags.forEach(t => L.circleMarker([t.lat, t.lon], { radius: 6, color: "#fff", weight: 2, fillColor: "#B5541A", fillOpacity: 1 })
+      .bindTooltip(t.label).addTo(DM.layer));
+    setTimeout(() => { DM.map.invalidateSize(); DM.map.fitBounds(L.latLngBounds(R.pts).pad(0.15), { maxZoom: 19 }); }, 80);
+    tip.textContent = base + " Tap a line or dot for details.";
+  } else {
+    requestAnimationFrame(() => drawRouteCanvas(el, R));
+    tip.textContent = "Map background unavailable (no internet): showing the route shape only. " + base;
+  }
+}
 
 function show(id) { ["setup", "rec", "done"].forEach(x => $(x).classList.toggle("hidden", x !== id)); }
 
